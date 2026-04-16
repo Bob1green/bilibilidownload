@@ -98,7 +98,7 @@ def get_video_info(bvid):
         return {'success': False, 'error': str(e)}
 
 def get_video_download_info(bvid):
-    """获取视频下载地址 - 同时获取视频和音频"""
+    """获取视频下载地址"""
     try:
         headers = {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
@@ -116,7 +116,8 @@ def get_video_download_info(bvid):
         video_data = data['data']
         cid = video_data['cid']
         
-        # 获取视频播放地址 - 使用 dash 格式
+        # 获取视频播放地址 - 尝试多种方式
+        # 方式1: 使用 dash 格式（支持高清）
         play_url = f'https://api.bilibili.com/x/player/playurl?bvid={bvid}&cid={cid}&qn=80&fnver=0&fnval=4048&fourk=1'
         
         response = requests.get(play_url, headers=headers, timeout=10)
@@ -125,48 +126,46 @@ def get_video_download_info(bvid):
         if play_data.get('code') == 0:
             data = play_data['data']
             
-            # 使用 dash 格式（视频和音频分开）
+            # 优先使用 dash 格式
             if 'dash' in data and data['dash']:
                 dash = data['dash']
-                
-                # 获取视频流
-                video_url = None
-                video_size = 0
                 if 'video' in dash and len(dash['video']) > 0:
+                    # 选择第一个视频流（通常是最高质量）
                     video = dash['video'][0]
                     video_url = video.get('baseUrl') or video.get('url')
-                    video_size = video.get('size', 0)
-                
-                # 获取音频流
-                audio_url = None
-                audio_size = 0
-                if 'audio' in dash and len(dash['audio']) > 0:
-                    audio = dash['audio'][0]
-                    audio_url = audio.get('baseUrl') or audio.get('url')
-                    audio_size = audio.get('size', 0)
-                
-                if video_url and audio_url:
-                    return {
-                        'video_url': video_url,
-                        'audio_url': audio_url,
-                        'video_size': video_size,
-                        'audio_size': audio_size,
-                        'total_size': video_size + audio_size,
-                        'quality': dash['video'][0].get('id', 80)
-                    }
+                    if video_url:
+                        return {
+                            'url': video_url,
+                            'size': video.get('size', 0),
+                            'quality': video.get('id', 80)
+                        }
             
-            # 使用 durl 格式（备用，音视频合并的）
+            # 使用 durl 格式（备用）
             if 'durl' in data and data['durl']:
                 durl = data['durl']
                 if len(durl) > 0:
                     return {
-                        'video_url': durl[0].get('url'),
-                        'audio_url': None,
-                        'video_size': durl[0].get('size', 0),
-                        'audio_size': 0,
-                        'total_size': durl[0].get('size', 0),
+                        'url': durl[0].get('url'),
+                        'size': durl[0].get('size', 0),
                         'quality': 80
                     }
+        
+        # 方式2: 尝试不同的 fnval 参数
+        for fnval in [16, 0]:
+            play_url = f'https://api.bilibili.com/x/player/playurl?bvid={bvid}&cid={cid}&qn=80&fnver=0&fnval={fnval}&fourk=1'
+            response = requests.get(play_url, headers=headers, timeout=10)
+            play_data = response.json()
+            
+            if play_data.get('code') == 0:
+                data = play_data['data']
+                if 'durl' in data and data['durl']:
+                    durl = data['durl']
+                    if len(durl) > 0:
+                        return {
+                            'url': durl[0].get('url'),
+                            'size': durl[0].get('size', 0),
+                            'quality': 80
+                        }
         
         return None
     except Exception as e:
@@ -194,7 +193,7 @@ def parse_video():
 
 @app.route('/api/download', methods=['POST'])
 def download_video():
-    """后端直接下载视频到本地download文件夹，使用FFmpeg合并音视频"""
+    """后端直接下载视频到本地download文件夹"""
     data = request.get_json()
     bvid = data.get('bvid', '')
     title = data.get('title', 'unknown')
@@ -218,9 +217,9 @@ def download_video():
         filepath = os.path.join(DOWNLOAD_DIR, filename)
         
         # 计算文件大小
-        file_size_mb = round(video_info['total_size'] / (1024 * 1024), 2) if video_info['total_size'] else 0
+        file_size_mb = round(video_info['size'] / (1024 * 1024), 2) if video_info['size'] else 0
         
-        # 使用正确的headers下载
+        # 使用正确的headers下载视频
         headers = {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
             'Referer': 'https://www.bilibili.com',
@@ -229,76 +228,18 @@ def download_video():
             'Connection': 'keep-alive'
         }
         
-        # 下载视频流
-        print(f"正在下载视频流...")
-        video_path = os.path.join(DOWNLOAD_DIR, f"temp_video_{bvid}.mp4")
-        response = requests.get(video_info['video_url'], headers=headers, stream=True, timeout=120)
+        # 下载视频到本地
+        response = requests.get(video_info['url'], headers=headers, stream=True, timeout=120)
         response.raise_for_status()
         
-        with open(video_path, 'wb') as f:
+        total_size = int(response.headers.get('content-length', 0)) or video_info.get('size', 0)
+        downloaded = 0
+        
+        with open(filepath, 'wb') as f:
             for chunk in response.iter_content(chunk_size=8192):
                 if chunk:
                     f.write(chunk)
-        
-        print(f"视频流下载完成: {os.path.getsize(video_path)} bytes")
-        
-        # 如果有音频流，下载音频流并合并
-        if video_info.get('audio_url'):
-            print(f"正在下载音频流...")
-            audio_path = os.path.join(DOWNLOAD_DIR, f"temp_audio_{bvid}.m4a")
-            response = requests.get(video_info['audio_url'], headers=headers, stream=True, timeout=120)
-            response.raise_for_status()
-            
-            with open(audio_path, 'wb') as f:
-                for chunk in response.iter_content(chunk_size=8192):
-                    if chunk:
-                        f.write(chunk)
-            
-            print(f"音频流下载完成: {os.path.getsize(audio_path)} bytes")
-            
-            # 使用FFmpeg合并视频和音频
-            if FFMPEG_PATH:
-                print(f"正在使用FFmpeg合并视频和音频...")
-                import subprocess
-                
-                ffmpeg_cmd = [
-                    FFMPEG_PATH,
-                    '-i', video_path,
-                    '-i', audio_path,
-                    '-c:v', 'copy',
-                    '-c:a', 'copy',
-                    '-y',
-                    filepath
-                ]
-                
-                print(f"执行命令: {' '.join(ffmpeg_cmd)}")
-                result = subprocess.run(ffmpeg_cmd, capture_output=True, text=True, timeout=300)
-                
-                if result.returncode == 0:
-                    print(f"FFmpeg合并成功!")
-                    # 合并成功，删除临时文件
-                    if os.path.exists(video_path):
-                        os.remove(video_path)
-                    if os.path.exists(audio_path):
-                        os.remove(audio_path)
-                else:
-                    print(f"FFmpeg error: {result.stderr}")
-                    # 如果ffmpeg失败，至少保留视频文件
-                    if os.path.exists(video_path):
-                        os.rename(video_path, filepath)
-                    if os.path.exists(audio_path):
-                        os.remove(audio_path)
-            else:
-                print("警告: 未找到FFmpeg，只保存视频流（无声音）")
-                if os.path.exists(video_path):
-                    os.rename(video_path, filepath)
-                if os.path.exists(audio_path):
-                    os.remove(audio_path)
-        else:
-            # 没有音频流（durl格式已包含音频），直接使用视频文件
-            print(f"使用durl格式（已包含音频）")
-            if os.path.exists(video_path):
-                os.rename(video_path, filepath)
+                    downloaded += len(chunk)
         
         # 记录到历史
         history = load_history()
@@ -321,8 +262,6 @@ def download_video():
         })
             
     except Exception as e:
-        import traceback
-        print(f"下载错误: {traceback.format_exc()}")
         return jsonify({'success': False, 'error': f'下载失败: {str(e)}'})
 
 @app.route('/api/proxy_download', methods=['POST'])
